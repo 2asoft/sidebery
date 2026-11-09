@@ -1,4 +1,5 @@
 import type { BgTab, IPCheckResult } from 'src/types'
+import type { SubmissionPromptData } from 'src/injections/submission-prompt'
 import * as Utils from 'src/utils'
 import * as E from 'src/enums'
 import { InstanceType } from 'src/enums'
@@ -8,6 +9,7 @@ import * as Tabs from 'src/services/tabs.bg'
 import * as IPC from 'src/services/ipc.bg'
 import * as Logs from 'src/services/logs'
 import * as Settings from 'src/services/settings'
+import { translate } from 'src/dict'
 
 type optBlockingResponse = browser.webRequest.BlockingResponse | void
 
@@ -22,7 +24,7 @@ export type ContainerRequestRoute =
   | { type: 'default' }
 export type ContainerRequestAction =
   | { type: 'allow' }
-  | { type: 'block' }
+  | { type: 'hold'; ownerContainerId: string }
   | { type: 'reroute'; targetContainerId?: string; preserveSource: boolean }
 
 export let containersProxies: Record<string, browser.proxy.ProxyInfo> = {}
@@ -432,7 +434,9 @@ export function getContainerRequestAction(
   if (route.type !== 'container' && isAutoReopeningSuppressed(info.cookieStoreId, tab)) {
     return { type: 'allow' }
   }
-  if (info.method !== 'GET' && route.type === 'container') return { type: 'block' }
+  if (info.method !== 'GET' && route.type === 'container') {
+    return { type: 'hold', ownerContainerId: route.containerId }
+  }
   if (info.method !== 'GET') return { type: 'allow' }
 
   return {
@@ -443,6 +447,165 @@ export function getContainerRequestAction(
       tab.initialNavigationPending !== true &&
       !Tabs.isEmptyTabUrl(tab.url),
   }
+}
+
+///
+/// Held form submissions
+///
+
+export type HeldSubmissionChoice = 'send' | 'openInOwner' | 'cancel'
+
+interface HeldSubmission {
+  token: string
+  requestId: string
+  decide: (choice: HeldSubmissionChoice) => void
+}
+
+/** Pending decisions on non-GET requests to owned URLs, by tab. */
+const heldSubmissions = new Map<ID, HeldSubmission>()
+
+/**
+ * Requests the user chose to send from their current container, by tab.
+ * Their redirects keep the request id and go through as part of the same
+ * submission.
+ */
+const sentSubmissions = new Map<ID, string>()
+
+/**
+ * Apply the user's choice from the in-page prompt. The token binds the
+ * choice to the prompt that was shown for the held request.
+ */
+export function decideHeldSubmission(token: string, choice: HeldSubmissionChoice): void {
+  for (const held of heldSubmissions.values()) {
+    if (held.token === token) return held.decide(choice)
+  }
+}
+
+function cancelHeldSubmission(tabId: ID): void {
+  heldSubmissions.get(tabId)?.decide('cancel')
+}
+
+/** A held request that fails, for example when the user stops loading. */
+export function containerRequestErrorHandler(info: browser.webRequest.ErrReqDetails): void {
+  const held = heldSubmissions.get(info.tabId)
+  if (held?.requestId === info.requestId) held.decide('cancel')
+}
+
+function setTabSubmissionPending(tab: BgTab, pending: boolean): void {
+  if (!IPC.isConnected(InstanceType.sidebar, tab.windowId)) return
+  IPC.sidebar(tab.windowId, 'setTabSubmissionPending', tab.id, pending).catch(err => {
+    Logs.warn('WebReq.setTabSubmissionPending: Cannot update the sidebar:', err)
+  })
+}
+
+function getContainerName(containerId: string): string {
+  const container = Containers.reactive.byId[containerId]
+  const name = container?.name ?? storedContainerNames[containerId]
+  return name ?? translate('omnibox.reopen_in_ctr.default_ctr_name')
+}
+
+async function showSubmissionPrompt(tabId: ID, data: SubmissionPromptData): Promise<void> {
+  await browser.tabs.executeScript(tabId, {
+    code: `window.sideberySubmissionPrompt=${JSON.stringify(data)};`,
+    runAt: 'document_start',
+    matchAboutBlank: true,
+  })
+  await browser.tabs.executeScript(tabId, {
+    file: '../injections/submission-prompt.js',
+    runAt: 'document_start',
+    matchAboutBlank: true,
+  })
+}
+
+function removeSubmissionPrompt(tabId: ID, token: string): void {
+  browser.tabs
+    .executeScript(tabId, {
+      code: `window.removeSideberySubmissionPrompt?.(${JSON.stringify(token)});`,
+      runAt: 'document_start',
+      matchAboutBlank: true,
+    })
+    .catch(() => {
+      // The page has navigated away or the tab is gone
+    })
+}
+
+/**
+ * Keep the request pending and ask in the page whether to send it from its
+ * current container. A later request from the same tab, or closing the tab,
+ * cancels it.
+ */
+function askAboutHeldSubmission(
+  tab: BgTab,
+  info: browser.webRequest.ReqDetails,
+  ownerContainerId: string
+): Promise<HeldSubmissionChoice> {
+  cancelHeldSubmission(tab.id)
+
+  return new Promise(resolve => {
+    const onRemoved = (tabId: ID) => {
+      if (tabId === tab.id) held.decide('cancel')
+    }
+    const held: HeldSubmission = {
+      token: crypto.randomUUID(),
+      requestId: info.requestId,
+      decide: choice => {
+        if (heldSubmissions.get(tab.id) !== held) return
+        heldSubmissions.delete(tab.id)
+        browser.tabs.onRemoved.removeListener(onRemoved)
+        setTabSubmissionPending(tab, false)
+        removeSubmissionPrompt(tab.id, held.token)
+        resolve(choice)
+      },
+    }
+    heldSubmissions.set(tab.id, held)
+    browser.tabs.onRemoved.addListener(onRemoved)
+    setTabSubmissionPending(tab, true)
+
+    const ownerName = getContainerName(ownerContainerId)
+    const sourceName = getContainerName(tab.cookieStoreId)
+    const prompt: SubmissionPromptData = {
+      token: held.token,
+      text: {
+        message: translate('submission_prompt.message', info.url, ownerName, sourceName),
+        openInOwner: translate('submission_prompt.open_in_owner', ownerName),
+        send: translate('submission_prompt.send', sourceName),
+        cancel: translate('submission_prompt.cancel'),
+      },
+    }
+    showSubmissionPrompt(tab.id, prompt).catch(err => {
+      Logs.err('WebReq.askAboutHeldSubmission: Cannot show the prompt:', err)
+      held.decide('cancel')
+    })
+  })
+}
+
+/**
+ * "Send" lets the original request through. "Open in owner" opens the owned
+ * URL in the owner container next to the form, which stays as it was.
+ */
+async function holdSubmission(
+  tab: BgTab,
+  info: browser.webRequest.ReqDetails,
+  ownerContainerId: string
+): Promise<browser.webRequest.BlockingResponse | void> {
+  const choice = await askAboutHeldSubmission(tab, info, ownerContainerId)
+  if (choice === 'send') {
+    sentSubmissions.set(tab.id, info.requestId)
+    return
+  }
+
+  if (choice === 'openInOwner') {
+    try {
+      await Tabs.waitForReady()
+      await Utils.GLOBAL_QUEUE.add(Tabs.reopenTab, tab, info.url, ownerContainerId, {
+        preserveSource: true,
+      })
+    } catch (err) {
+      Logs.err('WebReq.holdSubmission: Cannot open the URL in its container:', err)
+    }
+  }
+
+  return { cancel: true }
 }
 
 function isOwnedByAnotherContainer(info: browser.webRequest.ReqDetails): boolean {
@@ -493,6 +656,7 @@ function isSupersededRequest(info: browser.webRequest.ReqDetails): boolean {
 
 function forgetTabRequests(tabId: ID): void {
   latestTabRequests.delete(tabId)
+  sentSubmissions.delete(tabId)
 }
 
 export function containerRequestHandler(
@@ -510,6 +674,9 @@ export function containerRequestHandler(
 async function routeContainerRequest(
   info: browser.webRequest.ReqDetails
 ): Promise<browser.webRequest.BlockingResponse | void> {
+  if (sentSubmissions.get(info.tabId) === info.requestId) return
+  sentSubmissions.delete(info.tabId)
+  cancelHeldSubmission(info.tabId)
   latestTabRequests.set(info.tabId, info.requestId)
   const tab = await resolveRequestTab(info.tabId)
   if (!tab) return isOwnedByAnotherContainer(info) ? { cancel: true } : undefined
@@ -524,7 +691,7 @@ async function routeContainerRequest(
     panelContainerId
   )
   if (action.type === 'allow') return
-  if (action.type === 'block') return { cancel: true }
+  if (action.type === 'hold') return holdSubmission(tab, info, action.ownerContainerId)
 
   try {
     await Tabs.waitForReady()
@@ -608,6 +775,12 @@ function turnOnContainerRequestHandler(): void {
   if (!browser.webRequest) return
   if (!browser.tabs.onRemoved.hasListener(forgetTabRequests)) {
     browser.tabs.onRemoved.addListener(forgetTabRequests)
+  }
+  if (!browser.webRequest.onErrorOccurred.hasListener(containerRequestErrorHandler)) {
+    browser.webRequest.onErrorOccurred.addListener(containerRequestErrorHandler, {
+      urls: ['<all_urls>'],
+      types: ['main_frame'],
+    })
   }
   const eventTarget = browser.webRequest.onBeforeRequest
   if (!eventTarget.hasListener(containerRequestHandler)) {

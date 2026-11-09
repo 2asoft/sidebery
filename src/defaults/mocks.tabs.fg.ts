@@ -68,6 +68,7 @@ export class MTab implements Tab {
     branchColor: null,
     customColor: null,
     isGroup: false,
+    submissionPending: false,
   }
   sessionData?: TabSessionData | undefined
   titleEl?: HTMLElement | undefined

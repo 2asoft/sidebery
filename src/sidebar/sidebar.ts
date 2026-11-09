@@ -48,6 +48,7 @@ async function main(): Promise<void> {
     openTabs: Tabs.open,
     handleReopening: Tabs.handleReopening,
     takeNewTabContainer: Tabs.takeNewTabContainer,
+    setTabSubmissionPending: Tabs.setTabSubmissionPending,
     getActivePanelConfig: Sidebar.getActivePanelConfig,
     switchToPanel: Sidebar.switchToPanel,
     stopDrag: DnD.onExternalStop,

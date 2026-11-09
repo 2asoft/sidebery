@@ -2884,6 +2884,19 @@ export const commonTranslations: Translations = {
     fr: ctrName => `⭮ Réouvrir un onglet actif dans le conteneur “${ctrName}”`,
     ru: ctrName => `⭮ Переоткрыть активную вкладку в контейнере "${ctrName}"`,
   },
+  'submission_prompt.message': {
+    en: (url, owner, source) =>
+      `"${String(owner)}" container owns ${String(url)}. This form was submitted from "${String(source)}" container and is waiting.`,
+  },
+  'submission_prompt.open_in_owner': {
+    en: owner => `Open it in "${String(owner)}"`,
+  },
+  'submission_prompt.send': {
+    en: source => `Send from "${String(source)}"`,
+  },
+  'submission_prompt.cancel': {
+    en: 'Cancel',
+  },
   'omnibox.reopen_in_ctr.default_ctr_name': {
     en: 'Default container',
     de: 'Standardumgebung',

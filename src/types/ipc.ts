@@ -62,6 +62,7 @@ export type BgActions = {
   checkIpInfo: typeof WebReq.checkIpInfo
   disableAutoReopening: typeof WebReq.disableAutoReopening
   enableAutoReopening: typeof WebReq.enableAutoReopening
+  decideHeldSubmission: typeof WebReq.decideHeldSubmission
 
   saveToSync: typeof SyncBg.save
   saveTabsToSync: typeof SyncBg.saveTabs
@@ -104,6 +105,7 @@ export type SidebarActions = {
   getGroupInfo: (groupTabId: ID) => Promise<T.GroupInfo | null>
   handleReopening: (tabId: ID, dstContainerId?: string) => Promise<number | undefined>
   takeNewTabContainer: (tabId: ID) => Promise<string | null | undefined>
+  setTabSubmissionPending: (tabId: ID, pending: boolean) => void
 
   loadFavicons: () => void
   reloadFavicons: () => any

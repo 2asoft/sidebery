@@ -59,6 +59,7 @@ void (async function main() {
     checkIpInfo: WebReq.checkIpInfo,
     disableAutoReopening: WebReq.disableAutoReopening,
     enableAutoReopening: WebReq.enableAutoReopening,
+    decideHeldSubmission: WebReq.decideHeldSubmission,
 
     saveToSync: Sync.save,
     saveTabsToSync: Sync.saveTabs,

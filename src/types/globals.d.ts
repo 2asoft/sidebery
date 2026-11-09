@@ -17,6 +17,8 @@ interface MozFocusEvent extends FocusEvent {
 interface Window {
   sideberyInitData?: Record<string, any>
   onSideberyInitDataReady?: () => void
+  sideberySubmissionPrompt?: import('src/injections/submission-prompt').SubmissionPromptData
+  removeSideberySubmissionPrompt?: (token?: string) => void
 
   translations: Record<string, Record<string, TranslationFn | string>> | undefined
 

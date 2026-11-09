@@ -89,6 +89,8 @@ export interface ReactiveTabProps {
   branchColor: string | null
   customColor: string | null
   isGroup: boolean
+  /** A form submission from this tab waits for the user's choice. */
+  submissionPending: boolean
 }
 
 export interface BgTab extends NativeTab {

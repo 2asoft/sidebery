@@ -130,6 +130,17 @@ async function main() {
   })
   buildTasks.push(build(mergeConfig(base, inpagePreviewInjection, true)))
 
+  // Isolated script for the held form submission prompt (in-page)
+  const submissionPromptInjection = defineConfig({
+    build: {
+      rolldownOptions: {
+        input: { 'injections/submission-prompt': 'src/injections/submission-prompt.ts' },
+        output: { format: 'iife' },
+      },
+    },
+  })
+  buildTasks.push(build(mergeConfig(base, submissionPromptInjection, true)))
+
   const buildResults = await Promise.all(buildTasks)
 
   if (!IS_DEV) logOk('Scripts: Done')

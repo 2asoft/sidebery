@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, test, vi, type Mock } from 'vitest'
 import type { BgTab, Container } from 'src/types'
 import * as Settings from 'src/services/settings'
 import * as Containers from 'src/services/containers'
@@ -34,6 +34,8 @@ import {
   getContainerRequestRoute,
   listenToContainerRequestsAtStartup,
   proxyReqHandler,
+  containerRequestErrorHandler,
+  decideHeldSubmission,
   resolveRequestTab,
   updateReqHandlers,
 } from 'src/services/web-req.bg'
@@ -363,7 +365,7 @@ describe('container request routing', () => {
     })
   })
 
-  test('blocks a non-GET request for a URL owned by another container', () => {
+  test('holds a non-GET request for a URL owned by another container', () => {
     // Arrange
     const info = { cookieStoreId: containerA, method: 'POST', url: urls[containerB] }
 
@@ -376,7 +378,7 @@ describe('container request routing', () => {
     )
 
     // Assert
-    expect(action).toEqual({ type: 'block' })
+    expect(action).toEqual({ type: 'hold', ownerContainerId: containerB })
   })
 
   test('allows an excluded non-GET request instead of recreating it as GET', () => {
@@ -625,18 +627,206 @@ describe('container request routing', () => {
     expect(tabs.reopenTab).not.toHaveBeenCalled()
   })
 
-  test('cancels a non-GET request for an owned URL without recreating it', async () => {
-    // Arrange
-    loadReopenRules({ [containerB]: { include: ['site2.com'] } })
-    tabs.byId[2] = tab({ cookieStoreId: containerA })
-    const info = request({ cookieStoreId: containerA, method: 'POST', url: urls[containerB] })
+  describe('held form submission', () => {
+    let requestId = ''
+    const post = () =>
+      request({ cookieStoreId: containerA, method: 'POST', requestId, url: urls[containerB] })
+    const flush = () => new Promise(resolve => setTimeout(resolve, 0))
+    type RemovedListener = Parameters<typeof browser.tabs.onRemoved.addListener>[0]
+    let executeScript: Mock<typeof browser.tabs.executeScript>
+    let onTabRemoved: RemovedListener | undefined
 
-    // Act
-    const response = await containerRequestHandler(info)
+    function promptToken(): string {
+      const call = executeScript.mock.calls.find(([, opts]) => opts.code)
+      const code = call?.[1].code ?? ''
+      const data = JSON.parse(code.slice(code.indexOf('=') + 1).replace(/;$/, '')) as {
+        token: string
+      }
+      return data.token
+    }
 
-    // Assert
-    expect(response).toEqual({ cancel: true })
-    expect(tabs.reopenTab).not.toHaveBeenCalled()
+    beforeEach(() => {
+      requestId = crypto.randomUUID()
+      loadReopenRules({ [containerB]: { include: ['site2.com'] } })
+      tabs.byId[2] = tab({ cookieStoreId: containerA, url: 'https://forms.example/page' })
+      executeScript = vi.fn<typeof browser.tabs.executeScript>().mockResolvedValue([true])
+      browser.tabs.executeScript = executeScript
+      onTabRemoved = undefined
+      setTabRemovedEvent({
+        addListener: (listener: RemovedListener) => (onTabRemoved = listener),
+        removeListener: vi.fn(),
+        hasListener: vi.fn(),
+      })
+    })
+
+    test('sends the original request when the user chooses to', async () => {
+      // Arrange
+      const responsePromise = containerRequestHandler(post())
+      await flush()
+
+      // Act
+      decideHeldSubmission(promptToken(), 'send')
+      const response = await responsePromise
+
+      // Assert
+      expect(response).toBeUndefined()
+      expect(executeScript).toHaveBeenCalledWith(2, {
+        file: '../injections/submission-prompt.js',
+        runAt: 'document_start',
+        matchAboutBlank: true,
+      })
+    })
+
+    test('cancels the request when the user declines', async () => {
+      // Arrange
+      const responsePromise = containerRequestHandler(post())
+      await flush()
+
+      // Act
+      decideHeldSubmission(promptToken(), 'cancel')
+      const response = await responsePromise
+
+      // Assert
+      expect(response).toEqual({ cancel: true })
+      expect(tabs.reopenTab).not.toHaveBeenCalled()
+    })
+
+    test('opens the owned URL in the owner container next to the form', async () => {
+      // Arrange
+      const responsePromise = containerRequestHandler(post())
+      await flush()
+
+      // Act
+      decideHeldSubmission(promptToken(), 'openInOwner')
+      const response = await responsePromise
+
+      // Assert
+      expect(response).toEqual({ cancel: true })
+      expect(tabs.reopenTab).toHaveBeenCalledWith(tabs.byId[2], urls[containerB], containerB, {
+        preserveSource: true,
+      })
+    })
+
+    test('lets the redirect of a sent submission through', async () => {
+      // Arrange
+      const responsePromise = containerRequestHandler(post())
+      await flush()
+      decideHeldSubmission(promptToken(), 'send')
+      await responsePromise
+
+      // Act
+      const response = await containerRequestHandler({ ...post(), method: 'GET' })
+
+      // Assert
+      expect(response).toBeUndefined()
+      expect(tabs.reopenTab).not.toHaveBeenCalled()
+    })
+
+    test('cancels the request when it fails before a decision', async () => {
+      // Arrange
+      const responsePromise = containerRequestHandler(post())
+      await flush()
+
+      // Act
+      containerRequestErrorHandler({
+        ...post(),
+        error: 'NS_BINDING_ABORTED',
+        fromCache: false,
+        ip: '',
+        tabId: 2,
+      })
+      const response = await responsePromise
+
+      // Assert
+      expect(response).toEqual({ cancel: true })
+    })
+
+    test('removes only its own prompt once decided', async () => {
+      // Arrange
+      const responsePromise = containerRequestHandler(post())
+      await flush()
+      const token = promptToken()
+
+      // Act
+      decideHeldSubmission(token, 'cancel')
+      await responsePromise
+
+      // Assert
+      expect(executeScript).toHaveBeenCalledWith(2, {
+        code: `window.removeSideberySubmissionPrompt?.(${JSON.stringify(token)});`,
+        runAt: 'document_start',
+        matchAboutBlank: true,
+      })
+    })
+
+    test('cancels the request when the prompt cannot be shown', async () => {
+      // Arrange
+      executeScript.mockRejectedValue(new Error('Missing host permission'))
+
+      // Act
+      const response = await containerRequestHandler(post())
+
+      // Assert
+      expect(response).toEqual({ cancel: true })
+    })
+
+    test('cancels the request when its tab starts another navigation', async () => {
+      // Arrange
+      const responsePromise = containerRequestHandler(post())
+      await flush()
+
+      // Act
+      void containerRequestHandler(
+        request({ cookieStoreId: containerA, requestId: 'request-2', url: urls[containerA] })
+      )
+      const response = await responsePromise
+
+      // Assert
+      expect(response).toEqual({ cancel: true })
+    })
+
+    test('cancels the request when its tab closes', async () => {
+      // Arrange
+      const responsePromise = containerRequestHandler(post())
+      await flush()
+
+      // Act
+      onTabRemoved?.(2, { isWindowClosing: false, windowId: 1 })
+      const response = await responsePromise
+
+      // Assert
+      expect(response).toEqual({ cancel: true })
+    })
+
+    test('ignores a decision with an unknown token', async () => {
+      // Arrange
+      const responsePromise = containerRequestHandler(post())
+      await flush()
+      decideHeldSubmission('forged-token', 'send')
+
+      // Act
+      decideHeldSubmission(promptToken(), 'cancel')
+      const response = await responsePromise
+
+      // Assert
+      expect(response).toEqual({ cancel: true })
+    })
+
+    test('marks the tab in its sidebar while the decision is pending', async () => {
+      // Arrange
+      ipc.isConnected.mockReturnValue(true)
+      ipc.sidebar.mockResolvedValue(undefined)
+
+      // Act
+      const responsePromise = containerRequestHandler(post())
+      await flush()
+
+      // Assert
+      expect(ipc.sidebar).toHaveBeenCalledWith(1, 'setTabSubmissionPending', 2, true)
+      decideHeldSubmission(promptToken(), 'cancel')
+      await responsePromise
+      expect(ipc.sidebar).toHaveBeenCalledWith(1, 'setTabSubmissionPending', 2, false)
+    })
   })
 
   test('cancels a request for an owned URL when its replacement cannot be created', async () => {

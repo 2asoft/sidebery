@@ -51,6 +51,7 @@
           :style="{ '--bg': tab.reactive.badgeBg ?? '', '--fg': tab.reactive.badgeFg ?? '' }")
           template(v-if="tab.reactive.badge !== true") {{tab.reactive.badge}}
         .pending-mark
+        svg.submission-pending(v-if="tab.reactive.submissionPending"): use(href="#icon_ctr_include")
         .progress-spinner(v-if="Settings.state.animations")
         svg.progress-spinner(v-else): use(href="#icon_hourglass")
         .child-count(v-if="tab.reactive.folded && tab.reactive.branchLen") {{tab.reactive.branchLen}}

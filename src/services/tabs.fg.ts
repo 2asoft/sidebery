@@ -162,10 +162,20 @@ export function mutateNativeTabToSideberyTab(nativeTab: T.NativeTab): T.Tab {
       branchColor: null,
       color: null,
       isGroup: tab.isGroup,
+      submissionPending: false,
     }
   }
 
   return tab
+}
+
+/**
+ * Show on the tab that its form submission is held until the user decides
+ * in the page.
+ */
+export function setTabSubmissionPending(tabId: ID, pending: boolean): void {
+  const tab = byId[tabId]
+  if (tab) tab.reactive.submissionPending = pending
 }
 
 export function reactivateTab(tab: T.Tab) {

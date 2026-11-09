@@ -495,6 +495,20 @@
 // ---
 // -- Badge
 // -
+.Tab .submission-pending
+  position: absolute
+  right: 0
+  bottom: 0
+  width: 10px
+  height: 10px
+  fill: var(--tabs-activated-fg)
+  background-color: var(--frame-bg)
+  border-radius: 9999px
+  box-shadow: 0 0 0 1px var(--frame-bg)
+  transform: translate(50%, 50%)
+  z-index: 1
+  pointer-events: none
+
 .Tab .badge
   position: absolute
   min-height: var(--tabs-badge-min-size)
