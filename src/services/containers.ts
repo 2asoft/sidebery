@@ -77,6 +77,9 @@ export function findUnique(
 
 /**
  * Parse match string for include/exclude rules. No error throwing.
+ *
+ * Drops the `g` and `y` flags: rules are reused for every request, and
+ * those flags make RegExp.test() resume from the previous match.
  */
 export function parseReopenRule(s: string): string | RegExp | undefined {
   const urlMatchStr = s.trim()
@@ -84,8 +87,9 @@ export function parseReopenRule(s: string): string | RegExp | undefined {
 
   const isMatchStrRe = RE_STR_RE.exec(urlMatchStr)
   if (isMatchStrRe?.groups?.re) {
+    const flags = isMatchStrRe.groups.flags?.replace(/[gy]/g, '')
     try {
-      return new RegExp(isMatchStrRe?.groups?.re, isMatchStrRe?.groups?.flags)
+      return new RegExp(isMatchStrRe.groups.re, flags)
     } catch {
       Logs.warn(`Containers.parseReopenRule: Cannot parse RegExp: ${urlMatchStr}`)
     }
