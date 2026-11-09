@@ -58,7 +58,6 @@ describe('initial navigation state', () => {
 describe('reopenTab', () => {
   beforeEach(() => {
     browser.tabs.create = vi.fn().mockResolvedValue({})
-    browser.tabs.reload = vi.fn().mockResolvedValue(undefined)
     browser.tabs.remove = vi.fn().mockResolvedValue(undefined)
   })
 
@@ -81,7 +80,6 @@ describe('reopenTab', () => {
       pinned: false,
       openerTabId: 1,
     })
-    expect(browser.tabs.reload).toHaveBeenCalledWith(1)
     expect(browser.tabs.remove).not.toHaveBeenCalled()
   })
 })

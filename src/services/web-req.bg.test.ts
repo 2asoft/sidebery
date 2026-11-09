@@ -1,8 +1,11 @@
 import { beforeEach, describe, expect, test, vi } from 'vitest'
-import type { BgTab } from 'src/types'
+import type { BgTab, Container } from 'src/types'
 import * as Settings from 'src/services/settings'
+import * as Containers from 'src/services/containers'
+import { DEFAULT_CONTAINER } from 'src/defaults'
+import { TabReopenRuleType } from 'src/enums'
 
-vi.mock('src/services/tabs.bg', () => ({
+const tabs = vi.hoisted(() => ({
   byId: {} as Record<ID, BgTab>,
   reopenTab: vi.fn(),
   showProxyBadge: vi.fn(),
@@ -11,11 +14,18 @@ vi.mock('src/services/tabs.bg', () => ({
     url === '' || url.startsWith('about:blank') || url.startsWith('about:newtab'),
 }))
 
+vi.mock('src/services/tabs.bg', () => tabs)
+
 import {
+  containerRequestHandler,
   containersProxies,
+  disableAutoReopening,
+  enableAutoReopening,
   getContainerRequestAction,
   getContainerRequestRoute,
   proxyReqHandler,
+  resolveRequestTab,
+  updateReqHandlers,
 } from 'src/services/web-req.bg'
 
 function tab(overrides: Partial<BgTab> = {}): BgTab {
@@ -37,10 +47,130 @@ function tab(overrides: Partial<BgTab> = {}): BgTab {
   }
 }
 
+function request(
+  overrides: Partial<browser.webRequest.ReqDetails> = {}
+): browser.webRequest.ReqDetails {
+  return {
+    cookieStoreId: 'firefox-default',
+    documentUrl: '',
+    frameId: 0,
+    incognito: false,
+    method: 'GET',
+    originUrl: '',
+    parentFrameId: -1,
+    proxyInfo: { type: 'direct' },
+    requestId: 'request-1',
+    tabId: 2,
+    thirdParty: false,
+    timeStamp: 0,
+    type: 'main_frame',
+    url: 'https://example.com/page',
+    ...overrides,
+  }
+}
+
+function setTabCreatedEvent(event: typeof browser.tabs.onCreated): void {
+  Object.defineProperty(browser.tabs, 'onCreated', { configurable: true, value: event })
+}
+
+function setTabRemovedEvent(event: typeof browser.tabs.onRemoved): void {
+  Object.defineProperty(browser.tabs, 'onRemoved', { configurable: true, value: event })
+}
+
+type RuleFixture = { include?: string[]; exclude?: string[] }
+
+function loadReopenRules(rulesByContainer: Record<string, RuleFixture>): void {
+  const byId: Record<string, Container> = {}
+  for (const [id, rules] of Object.entries(rulesByContainer)) {
+    const include = (rules.include ?? []).map(url => ({ type: TabReopenRuleType.Include, url }))
+    const exclude = (rules.exclude ?? []).map(url => ({ type: TabReopenRuleType.Exclude, url }))
+    byId[id] = {
+      ...DEFAULT_CONTAINER,
+      id,
+      cookieStoreId: id,
+      reopenRulesActive: true,
+      reopenRules: [...include, ...exclude].map((rule, i) => ({ id: i, active: true, ...rule })),
+    }
+  }
+  Containers.reactive.byId = byId
+  Object.defineProperty(browser.proxy, 'onRequest', {
+    configurable: true,
+    value: { addListener: vi.fn(), removeListener: vi.fn(), hasListener: () => false },
+  })
+  updateReqHandlers()
+}
+
 describe('container request routing', () => {
   beforeEach(() => {
+    tabs.byId = {}
     Settings.state.containerReopenPreserveSource = false
+    tabs.reopenTab.mockReset().mockResolvedValue(true)
+    vi.restoreAllMocks()
+    setTabCreatedEvent({
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      hasListener: vi.fn(),
+    })
+    setTabRemovedEvent({
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      hasListener: vi.fn(),
+    })
   })
+
+  test('resolves a newly opened tab before the created event is processed', async () => {
+    // Arrange
+    const nativeTab = tab({ url: 'about:blank', openerTabId: 1 })
+    const get = vi.fn().mockResolvedValue(nativeTab)
+    browser.tabs.get = get
+
+    // Act
+    const result = await resolveRequestTab(nativeTab.id)
+
+    // Assert
+    expect(result).toEqual({ ...nativeTab, initialNavigationPending: true })
+    expect(get).toHaveBeenCalledWith(nativeTab.id)
+  })
+
+  test('waits for a newly opened tab when it is not immediately available', async () => {
+    // Arrange
+    const nativeTab = tab({ url: 'about:blank', openerTabId: 1 })
+    let onCreated: ((createdTab: browser.tabs.Tab) => void) | undefined
+    setTabCreatedEvent({
+      addListener: (listener: (createdTab: browser.tabs.Tab) => void) => (onCreated = listener),
+      removeListener: vi.fn(),
+      hasListener: vi.fn(),
+    })
+    browser.tabs.get = vi.fn().mockRejectedValue(new Error('Invalid tab ID'))
+    const resultPromise = resolveRequestTab(nativeTab.id)
+
+    // Act
+    onCreated?.(nativeTab)
+    const result = await resultPromise
+
+    // Assert
+    expect(result).toEqual({ ...nativeTab, initialNavigationPending: true })
+  })
+
+  test('stops waiting when the requested tab is removed', async () => {
+    // Arrange
+    let onRemoved: Parameters<typeof browser.tabs.onRemoved.addListener>[0] | undefined
+    setTabRemovedEvent({
+      addListener: listener => (onRemoved = listener),
+      removeListener: vi.fn(),
+      hasListener: vi.fn(),
+    })
+    browser.tabs.get = vi.fn().mockRejectedValue(new Error('Invalid tab ID'))
+    const resultPromise = resolveRequestTab(2)
+
+    // Act
+    onRemoved?.(2, { isWindowClosing: false, windowId: 1 })
+    const result = await resultPromise
+
+    // Assert
+    expect(result).toBeUndefined()
+  })
+
   const defaultContainer = 'firefox-default'
   const containerA = 'firefox-container-a'
   const containerB = 'firefox-container-b'
@@ -140,7 +270,6 @@ describe('container request routing', () => {
   test.each(['', 'about:blank', 'about:newtab'])(
     'replaces an empty source tab with URL %j',
     sourceUrl => {
-      Settings.state.containerReopenPreserveSource = true
       const action = getContainerRequestAction(
         { cookieStoreId: defaultContainer, method: 'GET', url: urls[containerA] },
         tab({
@@ -191,7 +320,7 @@ describe('container request routing', () => {
     })
   })
 
-  test('routes a non-GET request for a URL owned by another container', () => {
+  test('blocks a non-GET request for a URL owned by another container', () => {
     // Arrange
     const info = { cookieStoreId: containerA, method: 'POST', url: urls[containerB] }
 
@@ -204,11 +333,7 @@ describe('container request routing', () => {
     )
 
     // Assert
-    expect(action).toEqual({
-      type: 'reroute',
-      targetContainerId: containerB,
-      preserveSource: false,
-    })
+    expect(action).toEqual({ type: 'block' })
   })
 
   test('allows an excluded non-GET request instead of recreating it as GET', () => {
@@ -226,6 +351,102 @@ describe('container request routing', () => {
 
     // Assert
     expect(action).toEqual({ type: 'allow' })
+  })
+
+  test('does not reroute private requests', async () => {
+    const response = await containerRequestHandler(request({ incognito: true }))
+
+    expect(response).toBeUndefined()
+    expect(tabs.reopenTab).not.toHaveBeenCalled()
+  })
+
+  test('honors a temporary manual-routing override', async () => {
+    const sourceTab = tab({ cookieStoreId: containerB, initialNavigationPending: true })
+    tabs.byId[sourceTab.id] = sourceTab
+    disableAutoReopening(containerB, 1000)
+
+    const response = await containerRequestHandler(
+      request({ cookieStoreId: containerB, requestId: 'manual-override' })
+    )
+    enableAutoReopening([])
+
+    expect(response).toBeUndefined()
+    expect(tabs.reopenTab).not.toHaveBeenCalled()
+  })
+
+  test('cancels a non-GET request for an owned URL without recreating it', async () => {
+    // Arrange
+    loadReopenRules({ [containerB]: { include: ['site2.com'] } })
+    tabs.byId[2] = tab({ cookieStoreId: containerA })
+    const info = request({ cookieStoreId: containerA, method: 'POST', url: urls[containerB] })
+
+    // Act
+    const response = await containerRequestHandler(info)
+
+    // Assert
+    expect(response).toEqual({ cancel: true })
+    expect(tabs.reopenTab).not.toHaveBeenCalled()
+  })
+
+  test('cancels a request for an owned URL when its replacement cannot be created', async () => {
+    // Arrange
+    loadReopenRules({ [containerB]: { include: ['site2.com'] } })
+    tabs.byId[2] = tab({ cookieStoreId: containerA })
+    tabs.reopenTab.mockRejectedValue(new Error('Invalid cookieStoreId'))
+    const info = request({ cookieStoreId: containerA, url: urls[containerB] })
+
+    // Act
+    const response = await containerRequestHandler(info)
+
+    // Assert
+    expect(response).toEqual({ cancel: true })
+  })
+
+  test('allows an excluded request when its replacement cannot be created', async () => {
+    // Arrange
+    loadReopenRules({ [containerA]: { exclude: ['example.com'] } })
+    tabs.byId[2] = tab({ cookieStoreId: containerA })
+    tabs.reopenTab.mockRejectedValue(new Error('Window closed'))
+    const info = request({ cookieStoreId: containerA, url: urls[defaultContainer] })
+
+    // Act
+    const response = await containerRequestHandler(info)
+
+    // Assert
+    expect(response).toBeUndefined()
+  })
+
+  test('cancels a request for an owned URL when its tab cannot be resolved', async () => {
+    // Arrange
+    vi.useFakeTimers()
+    loadReopenRules({ [containerB]: { include: ['site2.com'] } })
+    browser.tabs.get = vi.fn().mockRejectedValue(new Error('Invalid tab ID'))
+    const info = request({ cookieStoreId: containerA, url: urls[containerB] })
+
+    // Act
+    const responsePromise = containerRequestHandler(info)
+    await vi.runAllTimersAsync()
+    const response = await responsePromise
+
+    // Assert
+    vi.useRealTimers()
+    expect(response).toEqual({ cancel: true })
+    expect(tabs.reopenTab).not.toHaveBeenCalled()
+  })
+
+  test('stops waiting for a tab that never appears', async () => {
+    // Arrange
+    vi.useFakeTimers()
+    browser.tabs.get = vi.fn().mockRejectedValue(new Error('Invalid tab ID'))
+
+    // Act
+    const resultPromise = resolveRequestTab(2)
+    await vi.runAllTimersAsync()
+    const result = await resultPromise
+
+    // Assert
+    vi.useRealTimers()
+    expect(result).toBeUndefined()
   })
 
   test('selects the proxy configured for the routed container', () => {

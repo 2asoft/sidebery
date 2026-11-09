@@ -81,6 +81,9 @@ export const LINUX_HOME_RE = /^\/home\/(.+?)\//
 export const PATH_SEP_RE = /\/|\\/
 export const RE_STR_RE = /^\/(?<re>.*)\/(?<flags>[dgimsuvy]{1,8})?$/
 
+/** How long a blocked main-frame request waits for its tab to appear. */
+export const REQUEST_TAB_WAIT_MS = 1000
+
 export const NOID: ID = -1
 export const SAMEID: ID = -5
 export const NEWID: ID = -10
