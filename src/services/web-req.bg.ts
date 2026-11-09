@@ -365,6 +365,13 @@ function ruleMatches(value: RegExp | string, url: string): boolean {
   return url.includes(value as string)
 }
 
+/**
+ * Route a URL by include and exclude rules. A container with include rules
+ * accepts only URLs those rules match: any other URL that no container
+ * claims goes to the default container. A container without include rules
+ * keeps every URL that no other container claims, unless its exclude rules
+ * match it.
+ */
 export function getContainerRequestRoute(
   sourceContainerId: ID,
   url: string,
@@ -372,24 +379,27 @@ export function getContainerRequestRoute(
   excludes: Record<ID, (RegExp | string)[]> = excludeHostsRules
 ): ContainerRequestRoute | undefined {
   let includedUrl = false
+  let sourceHasIncludeRule = false
   let sourceMatchesIncludeRule = false
   let matchedContainerId: string | undefined
 
   for (const rule of includes) {
+    const sourceRule = sourceContainerId === rule.ctx
+    if (sourceRule) sourceHasIncludeRule = true
     if (!ruleMatches(rule.value, url)) continue
 
     includedUrl = true
-    if (sourceContainerId === rule.ctx) sourceMatchesIncludeRule = true
+    if (sourceRule) sourceMatchesIncludeRule = true
     else if (!matchedContainerId) matchedContainerId = rule.ctx
   }
 
   if (sourceMatchesIncludeRule) return
   if (matchedContainerId) return { type: 'container', containerId: matchedContainerId }
+  if (includedUrl) return
+  if (sourceHasIncludeRule) return { type: 'default' }
 
-  if (!includedUrl) {
-    const sourceExcludes = excludes[sourceContainerId]
-    if (sourceExcludes?.some(rule => ruleMatches(rule, url))) return { type: 'default' }
-  }
+  const sourceExcludes = excludes[sourceContainerId]
+  if (sourceExcludes?.some(rule => ruleMatches(rule, url))) return { type: 'default' }
 
   return
 }

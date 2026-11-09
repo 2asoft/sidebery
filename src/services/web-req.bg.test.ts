@@ -254,12 +254,23 @@ describe('container request routing', () => {
     expect(route).toEqual(expectedRoute)
   })
 
-  test('leaves an unmatched URL in its source container without an exclude rule', () => {
+  test('sends an unclaimed URL out of a container with include rules', () => {
     // Arrange
     const url = urls[defaultContainer]
 
     // Act
     const route = getContainerRequestRoute(containerA, url, includeRules, {})
+
+    // Assert
+    expect(route).toEqual({ type: 'default' })
+  })
+
+  test('leaves an unclaimed URL in a container without include rules', () => {
+    // Arrange
+    const url = urls[defaultContainer]
+
+    // Act
+    const route = getContainerRequestRoute('firefox-container-c', url, includeRules, {})
 
     // Assert
     expect(route).toBeUndefined()
@@ -398,7 +409,7 @@ describe('container request routing', () => {
     expect(action).toEqual({ type: 'allow' })
   })
 
-  test('uses the panel container for an unmatched new-tab request', () => {
+  test('keeps a new-tab request when the panel container accepts only other URLs', () => {
     // Arrange
     const info = { cookieStoreId: defaultContainer, method: 'GET', url: urls[defaultContainer] }
     const newTab = tab({ cookieStoreId: defaultContainer, initialNavigationPending: true })
@@ -407,9 +418,22 @@ describe('container request routing', () => {
     const action = getContainerRequestAction(info, newTab, includeRules, {}, containerA)
 
     // Assert
+    expect(action).toEqual({ type: 'allow' })
+  })
+
+  test('uses a panel container without include rules for an unclaimed URL', () => {
+    // Arrange
+    const info = { cookieStoreId: defaultContainer, method: 'GET', url: urls[defaultContainer] }
+    const newTab = tab({ cookieStoreId: defaultContainer, initialNavigationPending: true })
+    const panelContainer = 'firefox-container-c'
+
+    // Act
+    const action = getContainerRequestAction(info, newTab, includeRules, {}, panelContainer)
+
+    // Assert
     expect(action).toEqual({
       type: 'reroute',
-      targetContainerId: containerA,
+      targetContainerId: panelContainer,
       preserveSource: false,
     })
   })
@@ -429,11 +453,12 @@ describe('container request routing', () => {
 
   test('keeps a new-tab request already in the panel container', () => {
     // Arrange
-    const info = { cookieStoreId: containerA, method: 'GET', url: urls[defaultContainer] }
-    const newTab = tab({ cookieStoreId: containerA, initialNavigationPending: true })
+    const panelContainer = 'firefox-container-c'
+    const info = { cookieStoreId: panelContainer, method: 'GET', url: urls[defaultContainer] }
+    const newTab = tab({ cookieStoreId: panelContainer, initialNavigationPending: true })
 
     // Act
-    const action = getContainerRequestAction(info, newTab, includeRules, {}, containerA)
+    const action = getContainerRequestAction(info, newTab, includeRules, {}, panelContainer)
 
     // Assert
     expect(action).toEqual({ type: 'allow' })
@@ -827,6 +852,22 @@ describe('container request routing', () => {
       await responsePromise
       expect(ipc.sidebar).toHaveBeenCalledWith(1, 'setTabSubmissionPending', 2, false)
     })
+  })
+
+  test('opens a link from a container with include rules to an unclaimed URL in the default container', async () => {
+    // Arrange
+    loadReopenRules({ [containerA]: { include: ['site1.com'] } })
+    tabs.byId[2] = tab({ cookieStoreId: containerA, initialNavigationPending: true })
+    const info = request({ cookieStoreId: containerA, url: urls[defaultContainer] })
+
+    // Act
+    const response = await containerRequestHandler(info)
+
+    // Assert
+    expect(tabs.reopenTab).toHaveBeenCalledWith(tabs.byId[2], urls[defaultContainer], undefined, {
+      preserveSource: false,
+    })
+    expect(response).toEqual({ cancel: true })
   })
 
   test('cancels a request for an owned URL when its replacement cannot be created', async () => {

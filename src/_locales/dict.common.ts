@@ -966,7 +966,8 @@ export const commonTranslations: Translations = {
     ja: 'URL が ("部分文字列" または "/RegExp/") を含む場合',
   },
   'popup.tab_reopen_rules.rule_suffix_include': {
-    en: n => `...reopen it in "${n}" container`,
+    en: n =>
+      `...reopen it in "${n}" container. URLs that no container's include rules match leave "${n}" for the default container.`,
     de: n => `...in Umgebung "${n}" neu öffnen`,
     fr: n => `…le rouvrir dans le conteneur “${n}”`,
     hu: n => `…újranyitás ebben a konténerben: ${n}`,
