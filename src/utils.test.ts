@@ -353,3 +353,23 @@ describe('Utils.compare()', () => {
     expect(Utils.compare(a, b)).toBe(false)
   })
 })
+
+describe('Utils.AsyncQueue', () => {
+  test('runs a queued task after the running task fails', async () => {
+    // Arrange
+    const queue = new Utils.AsyncQueue()
+    const failing = queue.add(() => Promise.reject(new Error('task failed')))
+    const queued = queue.add(() => Promise.resolve('next task ran'))
+    const failure = failing.catch((err: unknown) => err)
+
+    // Act
+    const result = await Promise.race([
+      queued,
+      new Promise(resolve => setTimeout(() => resolve('queue stalled'), 50)),
+    ])
+
+    // Assert
+    expect(await failure).toEqual(new Error('task failed'))
+    expect(result).toBe('next task ran')
+  })
+})

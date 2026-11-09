@@ -1317,13 +1317,13 @@ export class AsyncQueue {
 
     this._waitingQueue = true
 
-    const result = await fn(...args)
-
-    if (this._queue.length) this._processQueue()
-    else this._waitingQueue = false
-
-    /* eslint @typescript-eslint/no-unsafe-return: off */
-    return result
+    try {
+      /* eslint @typescript-eslint/no-unsafe-return: off */
+      return await fn(...args)
+    } finally {
+      if (this._queue.length) this._processQueue()
+      else this._waitingQueue = false
+    }
   }
 
   private async _processQueue() {
