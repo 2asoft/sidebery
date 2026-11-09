@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import type { BgTab, Container } from 'src/types'
 import * as Settings from 'src/services/settings'
 import * as Containers from 'src/services/containers'
@@ -8,6 +8,7 @@ import { TabReopenRuleType } from 'src/enums'
 const tabs = vi.hoisted(() => ({
   byId: {} as Record<ID, BgTab>,
   reopenTab: vi.fn(),
+  waitForReady: vi.fn(() => Promise.resolve()),
   showProxyBadge: vi.fn(),
   hideProxyBadge: vi.fn(),
   isEmptyTabUrl: (url: string) =>
@@ -31,6 +32,7 @@ import {
   enableAutoReopening,
   getContainerRequestAction,
   getContainerRequestRoute,
+  listenToContainerRequestsAtStartup,
   proxyReqHandler,
   resolveRequestTab,
   updateReqHandlers,
@@ -87,7 +89,25 @@ function setTabRemovedEvent(event: typeof browser.tabs.onRemoved): void {
 
 type RuleFixture = { include?: string[]; exclude?: string[] }
 
-function loadReopenRules(rulesByContainer: Record<string, RuleFixture>): void {
+function eventStub() {
+  return { addListener: vi.fn(), removeListener: vi.fn(), hasListener: vi.fn(() => false) }
+}
+
+function webRequestStub() {
+  return {
+    onAuthRequired: eventStub(),
+    onBeforeRequest: eventStub(),
+    onBeforeSendHeaders: eventStub(),
+    onCompleted: eventStub(),
+    onErrorOccurred: eventStub(),
+  }
+}
+
+function setWebRequest(value: ReturnType<typeof webRequestStub> | undefined): void {
+  Object.defineProperty(browser, 'webRequest', { configurable: true, value })
+}
+
+function containersWithRules(rulesByContainer: Record<string, RuleFixture>) {
   const byId: Record<string, Container> = {}
   for (const [id, rules] of Object.entries(rulesByContainer)) {
     const include = (rules.include ?? []).map(url => ({ type: TabReopenRuleType.Include, url }))
@@ -100,7 +120,11 @@ function loadReopenRules(rulesByContainer: Record<string, RuleFixture>): void {
       reopenRules: [...include, ...exclude].map((rule, i) => ({ id: i, active: true, ...rule })),
     }
   }
-  Containers.reactive.byId = byId
+  return byId
+}
+
+function loadReopenRules(rulesByContainer: Record<string, RuleFixture>): void {
+  Containers.reactive.byId = containersWithRules(rulesByContainer)
   Object.defineProperty(browser.proxy, 'onRequest', {
     configurable: true,
     value: { addListener: vi.fn(), removeListener: vi.fn(), hasListener: () => false },
@@ -699,5 +723,171 @@ describe('container request routing', () => {
     delete containersProxies[containerA]
 
     expect(result).toBe(proxy)
+  })
+})
+
+describe('container routing at browser startup', () => {
+  const rulesKey = 'containerRoutingRules'
+  const containerB = 'firefox-container-b'
+  const ownedRequest = () =>
+    request({ cookieStoreId: 'firefox-default', url: 'https://b.com/page' })
+  const storedRules = (includes: [string, string][]) =>
+    JSON.stringify({ includes, excludes: [], names: { [containerB]: 'B' } })
+
+  async function freshWebReq() {
+    vi.resetModules()
+    return await import('src/services/web-req.bg')
+  }
+
+  beforeEach(() => {
+    localStorage.clear()
+    setWebRequest(webRequestStub())
+    Object.defineProperty(browser.proxy, 'onRequest', { configurable: true, value: eventStub() })
+    tabs.byId = { 2: tab({ cookieStoreId: 'firefox-default' }) }
+    tabs.reopenTab.mockReset().mockResolvedValue(true)
+    tabs.waitForReady.mockReset().mockResolvedValue(undefined)
+  })
+
+  afterEach(() => {
+    setWebRequest(undefined)
+  })
+
+  test.each([
+    ['with', storedRules([[containerB, 'b.com']])],
+    ['without', null],
+  ])('listens during startup %s stored rules', (_, stored) => {
+    // Arrange
+    if (stored) localStorage.setItem(rulesKey, stored)
+
+    // Act
+    listenToContainerRequestsAtStartup()
+
+    // Assert
+    expect(browser.webRequest.onBeforeRequest.addListener).toHaveBeenCalledWith(
+      containerRequestHandler,
+      { urls: ['<all_urls>'], incognito: false, types: ['main_frame'] },
+      ['blocking']
+    )
+  })
+
+  test('routes a startup request with the rules stored by the previous session', async () => {
+    // Arrange
+    localStorage.setItem(rulesKey, storedRules([[containerB, 'b.com']]))
+    const FreshWebReq = await freshWebReq()
+    FreshWebReq.listenToContainerRequestsAtStartup()
+
+    // Act
+    const response = await FreshWebReq.containerRequestHandler(ownedRequest())
+
+    // Assert
+    expect(response).toEqual({ cancel: true })
+    expect(tabs.reopenTab).toHaveBeenCalledWith(tabs.byId[2], 'https://b.com/page', containerB, {
+      preserveSource: false,
+    })
+  })
+
+  test('does not route startup requests without stored rules', async () => {
+    // Arrange
+    const FreshWebReq = await freshWebReq()
+    FreshWebReq.listenToContainerRequestsAtStartup()
+
+    // Act
+    const response = FreshWebReq.containerRequestHandler(ownedRequest())
+
+    // Assert
+    expect(response).toBeUndefined()
+  })
+
+  test('ignores stored rules it cannot parse', async () => {
+    // Arrange
+    localStorage.setItem(rulesKey, '{"includes": "b.com"}')
+    const FreshWebReq = await freshWebReq()
+    FreshWebReq.listenToContainerRequestsAtStartup()
+
+    // Act
+    const response = FreshWebReq.containerRequestHandler(ownedRequest())
+
+    // Assert
+    expect(response).toBeUndefined()
+  })
+
+  test('waits for the tab list before rerouting a startup request', async () => {
+    // Arrange
+    let markTabsReady = (): void => {}
+    tabs.waitForReady.mockReturnValue(new Promise<void>(resolve => (markTabsReady = resolve)))
+    localStorage.setItem(rulesKey, storedRules([[containerB, 'b.com']]))
+    const FreshWebReq = await freshWebReq()
+    FreshWebReq.listenToContainerRequestsAtStartup()
+
+    // Act
+    const responsePromise = FreshWebReq.containerRequestHandler(ownedRequest())
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const reopenedBeforeReady = tabs.reopenTab.mock.calls.length
+    markTabsReady()
+    await responsePromise
+
+    // Assert
+    expect(reopenedBeforeReady).toBe(0)
+    expect(tabs.reopenTab).toHaveBeenCalledTimes(1)
+  })
+
+  test('drops a reroute whose tab started another request while tabs loaded', async () => {
+    // Arrange
+    let markTabsReady = (): void => {}
+    tabs.waitForReady.mockReturnValue(new Promise<void>(resolve => (markTabsReady = resolve)))
+    localStorage.setItem(rulesKey, storedRules([[containerB, 'b.com']]))
+    const FreshWebReq = await freshWebReq()
+    FreshWebReq.listenToContainerRequestsAtStartup()
+    const firstResponse = FreshWebReq.containerRequestHandler(ownedRequest())
+    await new Promise(resolve => setTimeout(resolve, 0))
+
+    // Act
+    void FreshWebReq.containerRequestHandler(
+      request({ cookieStoreId: 'firefox-default', requestId: 'request-2' })
+    )
+    markTabsReady()
+    const response = await firstResponse
+
+    // Assert
+    expect(response).toEqual({ cancel: true })
+    expect(tabs.reopenTab).not.toHaveBeenCalled()
+  })
+
+  test('stores the rules for the next browser start', () => {
+    // Arrange
+    Containers.reactive.byId = containersWithRules({ [containerB]: { include: ['b.com'] } })
+
+    // Act
+    updateReqHandlers()
+
+    // Assert
+    const stored = JSON.parse(localStorage.getItem(rulesKey) ?? '{}') as { includes: unknown }
+    expect(stored.includes).toEqual([[containerB, 'b.com']])
+  })
+
+  test('forgets the stored rules once no rule needs them', () => {
+    // Arrange
+    localStorage.setItem(rulesKey, storedRules([[containerB, 'b.com']]))
+    Settings.state.newTabCtxReopen = false
+    Containers.reactive.byId = {}
+
+    // Act
+    updateReqHandlers()
+
+    // Assert
+    expect(localStorage.getItem(rulesKey)).toBeNull()
+  })
+
+  test('keeps listening after container routing turns off', () => {
+    // Arrange
+    vi.mocked(browser.webRequest.onBeforeRequest.hasListener).mockReturnValue(true)
+    Settings.state.newTabCtxReopen = false
+    Containers.reactive.byId = {}
+
+    // Act
+    updateReqHandlers()
+
+    // Assert
+    expect(browser.webRequest.onBeforeRequest.removeListener).not.toHaveBeenCalled()
   })
 })

@@ -29,6 +29,24 @@ export let containersProxies: Record<string, browser.proxy.ProxyInfo> = {}
 
 const BG_URL = browser.runtime.getURL('bg/background.html')
 
+/**
+ * localStorage key of the routing rules last configured, which the background
+ * page reads synchronously to route requests made at browser startup.
+ */
+const ROUTING_RULES_KEY = 'containerRoutingRules'
+
+/** Raw rules as configured: [containerId, "substring" or "/RegExp/"] pairs. */
+interface StoredRoutingRules {
+  includes: [string, string][]
+  excludes: [string, string][]
+  names: Record<string, string>
+}
+
+/** Include or exclude rules, or panel new-tab routing, are configured. */
+let containerRoutingActive = false
+/** Container names from the stored rules, until containers are loaded. */
+let storedContainerNames: Record<string, string> = {}
+
 let includeHostsRules: IncludeRule[] = []
 let excludeHostsRules: Record<ID, (RegExp | string)[]> = {}
 let proxyAuthCredentials: Record<string, browser.webRequest.AuthCredentials> = {}
@@ -130,6 +148,7 @@ export function updateReqHandlers(): void {
   proxyAuthCredentials = {}
   pendingProxyAuthRequests.clear()
   userAgents = {}
+  const storedRules: StoredRoutingRules = { includes: [], excludes: [], names: {} }
 
   // Check containers config
   for (const ctr of Object.values(Containers.reactive.byId)) {
@@ -154,9 +173,12 @@ export function updateReqHandlers(): void {
         const subStrOrRE = Containers.parseReopenRule(rule.url)
         if (!subStrOrRE) continue
 
+        storedRules.names[ctr.id] = ctr.name
         if (rule.type === E.TabReopenRuleType.Include) {
           includeHostsRules.push({ ctx: ctr.id, value: subStrOrRE })
+          storedRules.includes.push([ctr.id, rule.url])
         } else {
+          storedRules.excludes.push([ctr.id, rule.url])
           if (ctrExclude) ctrExclude.push(subStrOrRE)
           else {
             ctrExclude = [subStrOrRE]
@@ -202,10 +224,12 @@ export function updateReqHandlers(): void {
     }
   }
 
-  if (hasIncRules || hasExcRules || Settings.state.newTabCtxReopen) {
+  containerRoutingActive = hasIncRules || hasExcRules || Settings.state.newTabCtxReopen
+  if (containerRoutingActive) {
     turnOnContainerRequestHandler()
+    localStorage.setItem(ROUTING_RULES_KEY, JSON.stringify(storedRules))
   } else {
-    turnOffContainerRequestHandler()
+    localStorage.removeItem(ROUTING_RULES_KEY)
   }
 
   if (hasProxy) turnOnProxyRequestHandler()
@@ -228,6 +252,67 @@ export function updateReqHandlersDebounced(delay = 500): void {
 ///
 /// Container routing
 ///
+
+function isRulePairList(value: unknown): value is [string, string][] {
+  if (!Array.isArray(value)) return false
+  return value.every(
+    pair =>
+      Array.isArray(pair) &&
+      pair.length === 2 &&
+      typeof pair[0] === 'string' &&
+      typeof pair[1] === 'string'
+  )
+}
+
+function parseStoredRoutingRules(raw: string | null): StoredRoutingRules | undefined {
+  if (!raw) return
+  let value: unknown
+  try {
+    value = JSON.parse(raw)
+  } catch {
+    return
+  }
+  if (typeof value !== 'object' || value === null) return
+  const { includes, excludes, names } = value as Record<string, unknown>
+  if (!isRulePairList(includes) || !isRulePairList(excludes)) return
+  if (typeof names !== 'object' || names === null) return
+  const stringNames = Object.entries(names).filter(
+    (entry): entry is [string, string] => typeof entry[1] === 'string'
+  )
+  return { includes, excludes, names: Object.fromEntries(stringNames) }
+}
+
+function applyStoredRoutingRules(rules: StoredRoutingRules): void {
+  for (const [ctx, url] of rules.includes) {
+    const value = Containers.parseReopenRule(url)
+    if (value) includeHostsRules.push({ ctx, value })
+  }
+  for (const [ctx, url] of rules.excludes) {
+    const value = Containers.parseReopenRule(url)
+    if (!value) continue
+    excludeHostsRules[ctx] = [...(excludeHostsRules[ctx] ?? []), value]
+  }
+  storedContainerNames = rules.names
+}
+
+/**
+ * Register the container request listener during the background page's
+ * synchronous startup. Firefox persists only blocking listeners registered
+ * there, and starts the extension early for matching requests made at the
+ * next browser startup, so the listener stays registered even while routing
+ * is inactive.
+ *
+ * Startup requests are routed with the rules stored by the previous session
+ * until updateReqHandlers replaces them with the loaded configuration.
+ */
+export function listenToContainerRequestsAtStartup(): void {
+  const storedRules = parseStoredRoutingRules(localStorage.getItem(ROUTING_RULES_KEY))
+  if (storedRules) {
+    applyStoredRoutingRules(storedRules)
+    containerRoutingActive = true
+  }
+  turnOnContainerRequestHandler()
+}
 
 /**
  * A tab the background has not processed yet is new: onTabCreated will mark
@@ -396,9 +481,11 @@ function forgetTabRequests(tabId: ID): void {
   latestTabRequests.delete(tabId)
 }
 
-export async function containerRequestHandler(
+export function containerRequestHandler(
   info: browser.webRequest.ReqDetails
-): Promise<browser.webRequest.BlockingResponse | void> {
+):
+  browser.webRequest.BlockingResponse | void | Promise<browser.webRequest.BlockingResponse | void> {
+  if (!containerRoutingActive) return
   if (
     info.incognito ||
     info.type !== 'main_frame' ||
@@ -408,6 +495,12 @@ export async function containerRequestHandler(
     return
   }
 
+  return routeContainerRequest(info)
+}
+
+async function routeContainerRequest(
+  info: browser.webRequest.ReqDetails
+): Promise<browser.webRequest.BlockingResponse | void> {
   latestTabRequests.set(info.tabId, info.requestId)
   const tab = await resolveRequestTab(info.tabId)
   if (!tab) return isOwnedByAnotherContainer(info) ? { cancel: true } : undefined
@@ -426,6 +519,8 @@ export async function containerRequestHandler(
   if (action.type === 'block') return { cancel: true }
 
   try {
+    await Tabs.waitForReady()
+    if (isSupersededRequest(info)) return { cancel: true }
     await Utils.GLOBAL_QUEUE.add(Tabs.reopenTab, tab, info.url, action.targetContainerId, {
       preserveSource: action.preserveSource,
     })
@@ -514,14 +609,6 @@ function turnOnContainerRequestHandler(): void {
       types: ['main_frame'],
     }
     eventTarget.addListener(containerRequestHandler, filter, ['blocking'])
-  }
-}
-
-function turnOffContainerRequestHandler(): void {
-  if (!browser.webRequest) return
-  const eventTarget = browser.webRequest.onBeforeRequest
-  if (eventTarget.hasListener(containerRequestHandler)) {
-    eventTarget.removeListener(containerRequestHandler)
   }
 }
 

@@ -19,6 +19,8 @@ import * as Sync from 'src/services/sync.bg'
 import * as Omnibox from 'src/services/omnibox.bg'
 import * as Styles from 'src/services/styles.bg'
 
+WebReq.listenToContainerRequestsAtStartup()
+
 void (async function main() {
   markLocalStorage()
 

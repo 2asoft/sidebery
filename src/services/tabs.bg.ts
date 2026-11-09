@@ -19,6 +19,7 @@ import { translate } from 'src/dict'
 import * as Tabs from 'src/services/tabs.bg'
 
 export let ready = false
+let readyWaiters: (() => void)[] = []
 export let byId: Record<ID, T.BgTab> = {}
 export let cacheByWin: Record<ID, T.TabCache[]> = {}
 export let deferredEventHandling: (() => void)[] = []
@@ -70,6 +71,8 @@ export async function load(): Promise<void> {
   }
 
   ready = true
+  readyWaiters.forEach(resolve => resolve())
+  readyWaiters = []
 
   // Call deferred event handlers
   if (Tabs.deferredEventHandling.length) {
@@ -179,6 +182,15 @@ export function getInitialNavigationPending(
 ): boolean | undefined {
   if (status === 'complete' && !isEmptyTabUrl(url)) return false
   return current
+}
+
+/**
+ * Resolve once tabs are loaded, so tab operations do not race the initial
+ * tabs.query snapshot at startup.
+ */
+export function waitForReady(): Promise<void> {
+  if (ready) return Promise.resolve()
+  return new Promise(resolve => readyWaiters.push(resolve))
 }
 
 export function setupListeners(): void {
