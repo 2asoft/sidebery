@@ -16,6 +16,14 @@ const tabs = vi.hoisted(() => ({
 
 vi.mock('src/services/tabs.bg', () => tabs)
 
+const ipc = vi.hoisted(() => ({
+  isConnected: vi.fn(),
+  sidebar: vi.fn(),
+  sendToLastFocusedSidebar: vi.fn(),
+}))
+
+vi.mock('src/services/ipc.bg', () => ipc)
+
 import {
   containerRequestHandler,
   containersProxies,
@@ -104,6 +112,9 @@ describe('container request routing', () => {
   beforeEach(() => {
     tabs.byId = {}
     Settings.state.containerReopenPreserveSource = false
+    Settings.state.newTabCtxReopen = false
+    ipc.isConnected.mockReset().mockReturnValue(false)
+    ipc.sidebar.mockReset()
     tabs.reopenTab.mockReset().mockResolvedValue(true)
     vi.restoreAllMocks()
     setTabCreatedEvent({
@@ -128,7 +139,11 @@ describe('container request routing', () => {
     const result = await resolveRequestTab(nativeTab.id)
 
     // Assert
-    expect(result).toEqual({ ...nativeTab, initialNavigationPending: true })
+    expect(result).toEqual({
+      ...nativeTab,
+      initialNavigationPending: true,
+      newTabContainerPending: true,
+    })
     expect(get).toHaveBeenCalledWith(nativeTab.id)
   })
 
@@ -149,7 +164,11 @@ describe('container request routing', () => {
     const result = await resultPromise
 
     // Assert
-    expect(result).toEqual({ ...nativeTab, initialNavigationPending: true })
+    expect(result).toEqual({
+      ...nativeTab,
+      initialNavigationPending: true,
+      newTabContainerPending: true,
+    })
   })
 
   test('stops waiting when the requested tab is removed', async () => {
@@ -351,6 +370,214 @@ describe('container request routing', () => {
 
     // Assert
     expect(action).toEqual({ type: 'allow' })
+  })
+
+  test('uses the panel container for an unmatched new-tab request', () => {
+    // Arrange
+    const info = { cookieStoreId: defaultContainer, method: 'GET', url: urls[defaultContainer] }
+    const newTab = tab({ cookieStoreId: defaultContainer, initialNavigationPending: true })
+
+    // Act
+    const action = getContainerRequestAction(info, newTab, includeRules, {}, containerA)
+
+    // Assert
+    expect(action).toEqual({
+      type: 'reroute',
+      targetContainerId: containerA,
+      preserveSource: false,
+    })
+  })
+
+  test('keeps a new-tab request when the panel container excludes its URL', () => {
+    // Arrange
+    const info = { cookieStoreId: defaultContainer, method: 'GET', url: urls[defaultContainer] }
+    const newTab = tab({ cookieStoreId: defaultContainer, initialNavigationPending: true })
+    const excludes = { [containerA]: [/^https:\/\/example\.com(?:\/|$)/] }
+
+    // Act
+    const action = getContainerRequestAction(info, newTab, includeRules, excludes, containerA)
+
+    // Assert
+    expect(action).toEqual({ type: 'allow' })
+  })
+
+  test('keeps a new-tab request already in the panel container', () => {
+    // Arrange
+    const info = { cookieStoreId: containerA, method: 'GET', url: urls[defaultContainer] }
+    const newTab = tab({ cookieStoreId: containerA, initialNavigationPending: true })
+
+    // Act
+    const action = getContainerRequestAction(info, newTab, includeRules, {}, containerA)
+
+    // Assert
+    expect(action).toEqual({ type: 'allow' })
+  })
+
+  test('allows a non-GET new-tab request instead of recreating it as GET', () => {
+    // Arrange
+    const info = { cookieStoreId: defaultContainer, method: 'POST', url: urls[defaultContainer] }
+    const newTab = tab({ cookieStoreId: defaultContainer, initialNavigationPending: true })
+
+    // Act
+    const action = getContainerRequestAction(info, newTab, includeRules, {}, containerA)
+
+    // Assert
+    expect(action).toEqual({ type: 'allow' })
+  })
+
+  test('reroutes a new tab into the container its sidebar panel assigns', async () => {
+    // Arrange
+    Settings.state.newTabCtxReopen = true
+    loadReopenRules({})
+    const newTab = tab({
+      cookieStoreId: defaultContainer,
+      initialNavigationPending: true,
+      newTabContainerPending: true,
+    })
+    tabs.byId[newTab.id] = newTab
+    ipc.isConnected.mockReturnValue(true)
+    ipc.sidebar.mockResolvedValue(containerA)
+    const info = request({ cookieStoreId: defaultContainer, url: urls[defaultContainer] })
+
+    // Act
+    const response = await containerRequestHandler(info)
+
+    // Assert
+    expect(ipc.sidebar).toHaveBeenCalledWith(newTab.windowId, 'takeNewTabContainer', newTab.id)
+    expect(tabs.reopenTab).toHaveBeenCalledWith(newTab, urls[defaultContainer], containerA, {
+      preserveSource: false,
+    })
+    expect(response).toEqual({ cancel: true })
+  })
+
+  test('asks the sidebar about a new tab whose first page loaded without a request', async () => {
+    // Arrange
+    Settings.state.newTabCtxReopen = true
+    loadReopenRules({})
+    const newTab = tab({
+      cookieStoreId: defaultContainer,
+      initialNavigationPending: false,
+      newTabContainerPending: true,
+      url: 'moz-extension://new-tab-page/index.html',
+    })
+    tabs.byId[newTab.id] = newTab
+    ipc.isConnected.mockReturnValue(true)
+    ipc.sidebar.mockResolvedValue(containerA)
+    const info = request({ cookieStoreId: defaultContainer, url: urls[defaultContainer] })
+
+    // Act
+    const response = await containerRequestHandler(info)
+
+    // Assert
+    expect(ipc.sidebar).toHaveBeenCalledWith(newTab.windowId, 'takeNewTabContainer', newTab.id)
+    expect(response).toEqual({ cancel: true })
+  })
+
+  test('asks the sidebar about a new tab only once', async () => {
+    // Arrange
+    Settings.state.newTabCtxReopen = true
+    loadReopenRules({})
+    const newTab = tab({ cookieStoreId: defaultContainer, newTabContainerPending: true })
+    tabs.byId[newTab.id] = newTab
+    ipc.isConnected.mockReturnValue(true)
+    ipc.sidebar.mockResolvedValue(null)
+    const info = request({ cookieStoreId: defaultContainer, url: urls[defaultContainer] })
+    await containerRequestHandler(info)
+
+    // Act
+    await containerRequestHandler({ ...info, requestId: 'request-2' })
+
+    // Assert
+    expect(ipc.sidebar).toHaveBeenCalledTimes(1)
+  })
+
+  test('asks again while the sidebar does not know the new tab yet', async () => {
+    // Arrange
+    Settings.state.newTabCtxReopen = true
+    loadReopenRules({})
+    const newTab = tab({ cookieStoreId: defaultContainer, newTabContainerPending: true })
+    tabs.byId[newTab.id] = newTab
+    ipc.isConnected.mockReturnValue(true)
+    ipc.sidebar.mockResolvedValue(undefined)
+    const info = request({ cookieStoreId: defaultContainer, url: urls[defaultContainer] })
+    await containerRequestHandler(info)
+
+    // Act
+    await containerRequestHandler({ ...info, requestId: 'request-2' })
+
+    // Assert
+    expect(ipc.sidebar).toHaveBeenCalledTimes(2)
+  })
+
+  test("spends the panel container on a new tab's first request of any method", async () => {
+    // Arrange
+    Settings.state.newTabCtxReopen = true
+    loadReopenRules({})
+    const newTab = tab({ cookieStoreId: defaultContainer, newTabContainerPending: true })
+    tabs.byId[newTab.id] = newTab
+    ipc.isConnected.mockReturnValue(true)
+    ipc.sidebar.mockResolvedValue(containerA)
+    const post = request({
+      cookieStoreId: defaultContainer,
+      method: 'POST',
+      url: urls[defaultContainer],
+    })
+    await containerRequestHandler(post)
+
+    // Act
+    const response = await containerRequestHandler({
+      ...post,
+      method: 'GET',
+      requestId: 'request-2',
+    })
+
+    // Assert
+    expect(ipc.sidebar).not.toHaveBeenCalled()
+    expect(response).toBeUndefined()
+  })
+
+  test('drops a reroute whose tab started another request meanwhile', async () => {
+    // Arrange
+    Settings.state.newTabCtxReopen = true
+    loadReopenRules({})
+    const newTab = tab({ cookieStoreId: defaultContainer, newTabContainerPending: true })
+    tabs.byId[newTab.id] = newTab
+    ipc.isConnected.mockReturnValue(true)
+    let answer = (_: string): void => {}
+    ipc.sidebar.mockReturnValue(new Promise<string>(resolve => (answer = resolve)))
+    const first = request({ cookieStoreId: defaultContainer, url: urls[defaultContainer] })
+    const firstResponse = containerRequestHandler(first)
+    await new Promise(resolve => setTimeout(resolve, 0))
+
+    // Act
+    await containerRequestHandler({
+      ...first,
+      requestId: 'request-2',
+      url: 'https://example.com/next',
+    })
+    answer(containerA)
+    const response = await firstResponse
+
+    // Assert
+    expect(response).toEqual({ cancel: true })
+    expect(tabs.reopenTab).not.toHaveBeenCalled()
+  })
+
+  test('does not ask the sidebar about a loaded tab', async () => {
+    // Arrange
+    Settings.state.newTabCtxReopen = true
+    loadReopenRules({})
+    const loadedTab = tab({ cookieStoreId: defaultContainer, initialNavigationPending: false })
+    tabs.byId[loadedTab.id] = loadedTab
+    ipc.isConnected.mockReturnValue(true)
+    const info = request({ cookieStoreId: defaultContainer, url: urls[defaultContainer] })
+
+    // Act
+    const response = await containerRequestHandler(info)
+
+    // Assert
+    expect(ipc.sidebar).not.toHaveBeenCalled()
+    expect(response).toBeUndefined()
   })
 
   test('does not reroute private requests', async () => {

@@ -103,6 +103,7 @@ export type SidebarActions = {
   setDragInfo: (dragInfo: T.DragInfo) => void
   getGroupInfo: (groupTabId: ID) => Promise<T.GroupInfo | null>
   handleReopening: (tabId: ID, dstContainerId?: string) => Promise<number | undefined>
+  takeNewTabContainer: (tabId: ID) => Promise<string | null | undefined>
 
   loadFavicons: () => void
   reloadFavicons: () => any

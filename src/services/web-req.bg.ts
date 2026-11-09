@@ -1,6 +1,7 @@
 import type { BgTab, IPCheckResult } from 'src/types'
 import * as Utils from 'src/utils'
 import * as E from 'src/enums'
+import { InstanceType } from 'src/enums'
 import * as D from 'src/defaults'
 import * as Containers from 'src/services/containers'
 import * as Tabs from 'src/services/tabs.bg'
@@ -15,7 +16,10 @@ export interface IncludeRule {
   value: RegExp | string
 }
 
-export type ContainerRequestRoute = { type: 'container'; containerId: string } | { type: 'default' }
+export type ContainerRequestRoute =
+  | { type: 'container'; containerId: string }
+  | { type: 'panel'; containerId: string }
+  | { type: 'default' }
 export type ContainerRequestAction =
   | { type: 'allow' }
   | { type: 'block' }
@@ -198,7 +202,7 @@ export function updateReqHandlers(): void {
     }
   }
 
-  if (hasIncRules || hasExcRules) {
+  if (hasIncRules || hasExcRules || Settings.state.newTabCtxReopen) {
     turnOnContainerRequestHandler()
   } else {
     turnOffContainerRequestHandler()
@@ -225,6 +229,14 @@ export function updateReqHandlersDebounced(delay = 500): void {
 /// Container routing
 ///
 
+/**
+ * A tab the background has not processed yet is new: onTabCreated will mark
+ * it the same way.
+ */
+function untrackedNewTab(tab: browser.tabs.Tab): BgTab {
+  return { ...tab, initialNavigationPending: true, newTabContainerPending: true }
+}
+
 export async function resolveRequestTab(tabId: ID): Promise<BgTab | undefined> {
   const trackedTab = Tabs.byId[tabId]
   if (trackedTab) return trackedTab
@@ -242,7 +254,7 @@ export async function resolveRequestTab(tabId: ID): Promise<BgTab | undefined> {
     }
     const onCreated = (tab: browser.tabs.Tab) => {
       if (tab.id !== tabId) return
-      finish(Tabs.byId[tabId] ?? { ...tab, initialNavigationPending: true })
+      finish(Tabs.byId[tabId] ?? untrackedNewTab(tab))
     }
     const onRemoved = (removedTabId: ID) => {
       if (removedTabId === tabId) finish(undefined)
@@ -252,7 +264,7 @@ export async function resolveRequestTab(tabId: ID): Promise<BgTab | undefined> {
     browser.tabs.onRemoved.addListener(onRemoved)
     const timeout = setTimeout(() => finish(undefined), D.REQUEST_TAB_WAIT_MS)
     browser.tabs.get(tabId).then(
-      tab => finish(Tabs.byId[tabId] ?? { ...tab, initialNavigationPending: true }),
+      tab => finish(Tabs.byId[tabId] ?? untrackedNewTab(tab)),
       () => {
         const createdTab = Tabs.byId[tabId]
         if (createdTab) finish(createdTab)
@@ -295,20 +307,39 @@ export function getContainerRequestRoute(
   return
 }
 
+/**
+ * Route to the panel's new-tab container, unless that container's own rules
+ * would send the URL away again.
+ */
+function getPanelContainerRoute(
+  sourceContainerId: ID,
+  url: string,
+  panelContainerId: string | undefined,
+  includes: IncludeRule[],
+  excludes: Record<ID, (RegExp | string)[]>
+): ContainerRequestRoute | undefined {
+  if (!panelContainerId || panelContainerId === sourceContainerId) return
+  if (getContainerRequestRoute(panelContainerId, url, includes, excludes)) return
+  return { type: 'panel', containerId: panelContainerId }
+}
+
 export function getContainerRequestAction(
   info: Pick<browser.webRequest.ReqDetails, 'cookieStoreId' | 'method' | 'url'>,
   tab: BgTab,
   includes: IncludeRule[] = includeHostsRules,
-  excludes: Record<ID, (RegExp | string)[]> = excludeHostsRules
+  excludes: Record<ID, (RegExp | string)[]> = excludeHostsRules,
+  panelContainerId?: string
 ): ContainerRequestAction {
-  const route = getContainerRequestRoute(info.cookieStoreId, info.url, includes, excludes)
+  const route =
+    getContainerRequestRoute(info.cookieStoreId, info.url, includes, excludes) ??
+    getPanelContainerRoute(info.cookieStoreId, info.url, panelContainerId, includes, excludes)
   if (!route) return { type: 'allow' }
   if (info.method !== 'GET' && route.type === 'container') return { type: 'block' }
   if (info.method !== 'GET') return { type: 'allow' }
 
   return {
     type: 'reroute',
-    targetContainerId: route.type === 'container' ? route.containerId : undefined,
+    targetContainerId: route.type === 'default' ? undefined : route.containerId,
     preserveSource:
       Settings.state.containerReopenPreserveSource &&
       tab.initialNavigationPending !== true &&
@@ -318,6 +349,51 @@ export function getContainerRequestAction(
 
 function isOwnedByAnotherContainer(info: browser.webRequest.ReqDetails): boolean {
   return getContainerRequestRoute(info.cookieStoreId, info.url)?.type === 'container'
+}
+
+function isPanelContainerApplicable(info: browser.webRequest.ReqDetails, tab: BgTab): boolean {
+  if (!Settings.state.newTabCtxReopen) return false
+  if (info.method !== 'GET' || info.cookieStoreId !== D.DEFAULT_CONTAINER_ID) return false
+  return !getContainerRequestRoute(info.cookieStoreId, info.url)
+}
+
+/**
+ * Ask the sidebar which container its panel assigns to a new default-container
+ * tab. Only the sidebar knows the tab's panel and whether it was restored.
+ * The tab's first main-frame request spends the question, whatever its
+ * method, unless the sidebar cannot answer yet.
+ */
+async function getNewTabPanelContainer(
+  info: browser.webRequest.ReqDetails,
+  tab: BgTab
+): Promise<string | undefined> {
+  if (!tab.newTabContainerPending) return
+  if (!isPanelContainerApplicable(info, tab)) {
+    tab.newTabContainerPending = false
+    return
+  }
+  if (!IPC.isConnected(InstanceType.sidebar, tab.windowId)) return
+
+  tab.newTabContainerPending = false
+  let containerId: string | null | undefined
+  try {
+    containerId = await IPC.sidebar(tab.windowId, 'takeNewTabContainer', tab.id)
+  } catch (err) {
+    Logs.warn('WebReq.getNewTabPanelContainer: Cannot get panel container:', err)
+  }
+  if (containerId === undefined) tab.newTabContainerPending = true
+  return containerId ?? undefined
+}
+
+/** The latest main-frame request of each tab; an earlier one is abandoned. */
+const latestTabRequests = new Map<ID, string>()
+
+function isSupersededRequest(info: browser.webRequest.ReqDetails): boolean {
+  return latestTabRequests.get(info.tabId) !== info.requestId
+}
+
+function forgetTabRequests(tabId: ID): void {
+  latestTabRequests.delete(tabId)
 }
 
 export async function containerRequestHandler(
@@ -332,11 +408,20 @@ export async function containerRequestHandler(
     return
   }
 
+  latestTabRequests.set(info.tabId, info.requestId)
   const tab = await resolveRequestTab(info.tabId)
   if (!tab) return isOwnedByAnotherContainer(info) ? { cancel: true } : undefined
   if (tab.preventAutoReopening) return
 
-  const action = getContainerRequestAction(info, tab)
+  const panelContainerId = await getNewTabPanelContainer(info, tab)
+  if (isSupersededRequest(info)) return { cancel: true }
+  const action = getContainerRequestAction(
+    info,
+    tab,
+    includeHostsRules,
+    excludeHostsRules,
+    panelContainerId
+  )
   if (action.type === 'allow') return
   if (action.type === 'block') return { cancel: true }
 
@@ -418,6 +503,9 @@ function cancelDebouncedProxyAuthErrorHandler(containerId: string) {
 
 function turnOnContainerRequestHandler(): void {
   if (!browser.webRequest) return
+  if (!browser.tabs.onRemoved.hasListener(forgetTabRequests)) {
+    browser.tabs.onRemoved.addListener(forgetTabRequests)
+  }
   const eventTarget = browser.webRequest.onBeforeRequest
   if (!eventTarget.hasListener(containerRequestHandler)) {
     const filter: browser.webRequest.RequestFilter = {

@@ -106,6 +106,8 @@ export interface BgTab extends NativeTab {
   preventAutoReopening?: boolean
   reloadOnActivation?: boolean
   initialNavigationPending?: boolean
+  /** New tab whose panel container the sidebar has not been asked for yet. */
+  newTabContainerPending?: boolean
 }
 
 export interface InlineTabData {

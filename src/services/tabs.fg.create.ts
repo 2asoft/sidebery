@@ -133,6 +133,85 @@ export async function createTabInPanel(panel: Panel, conf?: CreateTabInPanelConf
   }
 }
 
+export interface NewTabPanelContainerOptions {
+  tab: Tab
+  panel: TabsPanel | undefined
+  attached?: boolean
+  /** The tab restores a recently closed tab. */
+  restored: boolean
+  /** Container routing created the tab to replace another one. */
+  reopened: boolean
+}
+
+/**
+ * Container the tab's panel assigns to a new tab opened in the default
+ * container, or undefined when the tab keeps its container.
+ */
+export function getNewTabPanelContainer(options: NewTabPanelContainerOptions): string | undefined {
+  const { tab, panel, attached, restored, reopened } = options
+  if (attached || restored || reopened) return
+  if (tab.cookieStoreId !== D.DEFAULT_CONTAINER_ID || !panel) return
+  return Containers.reactive.byId[panel.newTabCtx]?.id
+}
+
+const createdTabWaiters = new Map<ID, () => void>()
+/** New tabs the sidebar does not store, such as tabs of a restored session. */
+const skippedNewTabs = new Set<ID>()
+
+/**
+ * Release a background request waiting for this tab in takeNewTabContainer.
+ */
+export function notifyTabCreated(tabId: ID): void {
+  createdTabWaiters.get(tabId)?.()
+}
+
+/**
+ * Record that the sidebar will not store this new tab, so takeNewTabContainer
+ * answers for it instead of waiting.
+ */
+export function notifyTabSkipped(tabId: ID): void {
+  skippedNewTabs.add(tabId)
+  createdTabWaiters.get(tabId)?.()
+}
+
+function waitForCreatedTab(tabId: ID): Promise<void> {
+  return new Promise(resolve => {
+    const done = () => {
+      clearTimeout(timeout)
+      createdTabWaiters.delete(tabId)
+      resolve()
+    }
+    const timeout = setTimeout(done, D.REQUEST_TAB_WAIT_MS)
+    createdTabWaiters.set(tabId, done)
+  })
+}
+
+/**
+ * Hand the panel container of a new tab to the background request handler,
+ * once. Waits briefly when the sidebar has not processed the tab yet. The
+ * container still has to be the one the tab's current panel assigns: the
+ * tab may have moved, or the panel's setting may have changed, since the
+ * tab was created.
+ *
+ * Returns the container id, null when the tab gets no panel container, or
+ * undefined when the sidebar does not know the tab yet and cannot answer.
+ */
+export async function takeNewTabContainer(tabId: ID): Promise<string | null | undefined> {
+  if (!Tabs.byId[tabId] && !skippedNewTabs.has(tabId)) await waitForCreatedTab(tabId)
+  if (skippedNewTabs.delete(tabId)) return null
+
+  const tab = Tabs.byId[tabId]
+  if (!tab) return
+
+  const containerId = tab.reopenOnFirstRequestInContainer
+  tab.reopenOnFirstRequestInContainer = undefined
+  if (!containerId) return null
+
+  const panel = Sidebar.panelsById[tab.panelId]
+  if (!Utils.isTabsPanel(panel) || panel.newTabCtx !== containerId) return null
+  return Containers.reactive.byId[containerId]?.id ?? null
+}
+
 export async function handleReopening(tabId: ID, dstContainerId?: string) {
   const targetTab = Tabs.byId[tabId]
   if (!targetTab) {

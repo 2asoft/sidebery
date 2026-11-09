@@ -257,6 +257,7 @@ async function onTabCreated(nativeTab: NativeTab, attached?: boolean) {
   Selection.resetSelection()
 
   let panel, index, reopenedTabInfo, reopenedTabPanel, createGroup, autoGroupTab
+  let reopenedByRouting = false
   const initialOpenerId = nativeTab.openerTabId
   const initialOpener = Tabs.byId[nativeTab.openerTabId ?? -1]
   const tab = Tabs.mutateNativeTabToSideberyTab(nativeTab)
@@ -275,7 +276,10 @@ async function onTabCreated(nativeTab: NativeTab, attached?: boolean) {
       const sessionRestoreIsDetected = await tab.checkingSessionRestore
       tab.checkingSessionRestore = undefined
       tab.resolveSessionRestoreDetection = undefined
-      if (sessionRestoreIsDetected) return
+      if (sessionRestoreIsDetected) {
+        Tabs.notifyTabSkipped(tab.id)
+        return
+      }
       notSessionRestore = true
     }
   }
@@ -339,6 +343,7 @@ async function onTabCreated(nativeTab: NativeTab, attached?: boolean) {
     if (props.reopenedTab) {
       if (props.reopenedTab.reopening) props.reopenedTab.reopening.newId = tab.id
       else props.reopenedTab.reopening = { newId: tab.id }
+      reopenedByRouting = true
     }
   }
 
@@ -442,7 +447,10 @@ async function onTabCreated(nativeTab: NativeTab, attached?: boolean) {
         const sessionRestoreIsDetected = await tab.checkingSessionRestore
         tab.checkingSessionRestore = undefined
         tab.resolveSessionRestoreDetection = undefined
-        if (sessionRestoreIsDetected) return
+        if (sessionRestoreIsDetected) {
+          Tabs.notifyTabSkipped(tab.id)
+          return
+        }
       }
     }
 
@@ -505,19 +513,17 @@ async function onTabCreated(nativeTab: NativeTab, attached?: boolean) {
   }
 
   // Check if tab should be reopened in different container
-  if (
-    !attached &&
-    !reopenedTabInfo &&
-    tab.cookieStoreId === D.DEFAULT_CONTAINER_ID &&
-    panel &&
-    panel.newTabCtx !== 'none'
-  ) {
-    const container = Containers.reactive.byId[panel.newTabCtx]
-    if (container) tab.reopenOnFirstRequestInContainer = container.id
-  }
+  tab.reopenOnFirstRequestInContainer = Tabs.getNewTabPanelContainer({
+    tab,
+    panel,
+    attached,
+    restored: !!reopenedTabInfo,
+    reopened: reopenedByRouting,
+  })
 
   // Put new tab in state
   Tabs.byId[tab.id] = tab
+  Tabs.notifyTabCreated(tab.id)
   Tabs.list.splice(index, 0, tab)
   Tabs.reactivateTab(tab)
   Sidebar.recalcTabsPanels()

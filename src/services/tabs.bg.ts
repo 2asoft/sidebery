@@ -205,6 +205,7 @@ function onTabCreated(nativeTab: browser.tabs.Tab): void {
   const tab = mutateNativeTabToSideberyTab(nativeTab)
 
   tab.initialNavigationPending = true
+  tab.newTabContainerPending = true
   tab.internal = tab.url.startsWith(D.ADDON_HOST)
   tab.isGroup = tab.internal && Utils.isGroupUrl(tab.url)
 
