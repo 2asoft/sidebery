@@ -408,6 +408,16 @@ function getPanelContainerRoute(
   return { type: 'panel', containerId: panelContainerId }
 }
 
+/**
+ * A manual reopen in a chosen container overrides exclude rules and panel
+ * routing for that tab. Include rules still apply: their URLs open only in
+ * the container that owns them.
+ */
+function isAutoReopeningSuppressed(cookieStoreId: string, tab: BgTab): boolean {
+  if (tab.preventAutoReopening) return true
+  return !!disableReopeningForContainer && disableReopeningForContainer === cookieStoreId
+}
+
 export function getContainerRequestAction(
   info: Pick<browser.webRequest.ReqDetails, 'cookieStoreId' | 'method' | 'url'>,
   tab: BgTab,
@@ -419,6 +429,9 @@ export function getContainerRequestAction(
     getContainerRequestRoute(info.cookieStoreId, info.url, includes, excludes) ??
     getPanelContainerRoute(info.cookieStoreId, info.url, panelContainerId, includes, excludes)
   if (!route) return { type: 'allow' }
+  if (route.type !== 'container' && isAutoReopeningSuppressed(info.cookieStoreId, tab)) {
+    return { type: 'allow' }
+  }
   if (info.method !== 'GET' && route.type === 'container') return { type: 'block' }
   if (info.method !== 'GET') return { type: 'allow' }
 
@@ -439,6 +452,7 @@ function isOwnedByAnotherContainer(info: browser.webRequest.ReqDetails): boolean
 function isPanelContainerApplicable(info: browser.webRequest.ReqDetails, tab: BgTab): boolean {
   if (!Settings.state.newTabCtxReopen) return false
   if (info.method !== 'GET' || info.cookieStoreId !== D.DEFAULT_CONTAINER_ID) return false
+  if (isAutoReopeningSuppressed(info.cookieStoreId, tab)) return false
   return !getContainerRequestRoute(info.cookieStoreId, info.url)
 }
 
@@ -486,12 +500,7 @@ export function containerRequestHandler(
 ):
   browser.webRequest.BlockingResponse | void | Promise<browser.webRequest.BlockingResponse | void> {
   if (!containerRoutingActive) return
-  if (
-    info.incognito ||
-    info.type !== 'main_frame' ||
-    info.tabId === browser.tabs.TAB_ID_NONE ||
-    (disableReopeningForContainer && disableReopeningForContainer === info.cookieStoreId)
-  ) {
+  if (info.incognito || info.type !== 'main_frame' || info.tabId === browser.tabs.TAB_ID_NONE) {
     return
   }
 
@@ -504,7 +513,6 @@ async function routeContainerRequest(
   latestTabRequests.set(info.tabId, info.requestId)
   const tab = await resolveRequestTab(info.tabId)
   if (!tab) return isOwnedByAnotherContainer(info) ? { cancel: true } : undefined
-  if (tab.preventAutoReopening) return
 
   const panelContainerId = await getNewTabPanelContainer(info, tab)
   if (isSupersededRequest(info)) return { cancel: true }

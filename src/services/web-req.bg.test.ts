@@ -700,6 +700,54 @@ describe('container request routing', () => {
     expect(result).toBeUndefined()
   })
 
+  test('routes a manually reopened tab to the container that owns its URL', async () => {
+    // Arrange
+    loadReopenRules({ [containerB]: { include: ['site2.com'] } })
+    tabs.byId[2] = tab({ cookieStoreId: containerA, preventAutoReopening: true })
+    const info = request({ cookieStoreId: containerA, url: urls[containerB] })
+
+    // Act
+    const response = await containerRequestHandler(info)
+
+    // Assert
+    expect(tabs.reopenTab).toHaveBeenCalledWith(tabs.byId[2], urls[containerB], containerB, {
+      preserveSource: false,
+    })
+    expect(response).toEqual({ cancel: true })
+  })
+
+  test('keeps a manually reopened tab in a container that excludes its URL', async () => {
+    // Arrange
+    loadReopenRules({ [containerA]: { exclude: ['example.com'] } })
+    tabs.byId[2] = tab({ cookieStoreId: containerA, preventAutoReopening: true })
+    const info = request({ cookieStoreId: containerA, url: urls[defaultContainer] })
+
+    // Act
+    const response = await containerRequestHandler(info)
+
+    // Assert
+    expect(tabs.reopenTab).not.toHaveBeenCalled()
+    expect(response).toBeUndefined()
+  })
+
+  test('routes an owned URL during a temporary manual-routing override', async () => {
+    // Arrange
+    loadReopenRules({ [containerB]: { include: ['site2.com'] } })
+    tabs.byId[2] = tab({ cookieStoreId: containerA })
+    disableAutoReopening(containerA, 1000)
+    const info = request({ cookieStoreId: containerA, url: urls[containerB] })
+
+    // Act
+    const response = await containerRequestHandler(info)
+
+    // Assert
+    enableAutoReopening([])
+    expect(tabs.reopenTab).toHaveBeenCalledWith(tabs.byId[2], urls[containerB], containerB, {
+      preserveSource: false,
+    })
+    expect(response).toEqual({ cancel: true })
+  })
+
   test('selects the proxy configured for the routed container', () => {
     const proxy: browser.proxy.ProxyInfo = { host: 'proxy.example', port: '8080', type: 'http' }
     containersProxies[containerA] = proxy
