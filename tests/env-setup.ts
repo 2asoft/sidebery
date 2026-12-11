@@ -86,6 +86,8 @@ void (function () {
     tabs: {
       create: () => Promise.resolve({}),
       captureTab: () => 'tab image',
+      onCreated: new EventTarget(),
+      onRemoved: new EventTarget(),
     },
     windows: {},
   }

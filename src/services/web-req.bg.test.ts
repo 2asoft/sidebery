@@ -92,7 +92,16 @@ function setTabRemovedEvent(event: typeof browser.tabs.onRemoved): void {
 type RuleFixture = { include?: string[]; exclude?: string[] }
 
 function eventStub() {
-  return { addListener: vi.fn(), removeListener: vi.fn(), hasListener: vi.fn(() => false) }
+  const listeners = new Set<(...args: any[]) => any>()
+  return {
+    addListener: vi.fn((fn: (...args: any[]) => any) => {
+      listeners.add(fn)
+    }),
+    removeListener: vi.fn((fn: (...args: any[]) => any) => {
+      listeners.delete(fn)
+    }),
+    hasListener: vi.fn((fn: (...args: any[]) => any) => listeners.has(fn)),
+  }
 }
 
 function webRequestStub() {
