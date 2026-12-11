@@ -94,4 +94,34 @@ export default [
       'no-unused-labels': 'off',
     },
   },
+
+  // Container routing invariants
+  {
+    files: ['./src/**/*.js', './src/**/*.mjs', './src/**/*.ts', './src/**/*.vue'],
+    ignores: ['./src/services/web-req.bg.ts', './src/**/*.test.ts'],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector:
+            'MemberExpression[object.property.name="webRequest"][property.name="onBeforeRequest"]',
+          message:
+            'Only src/services/web-req.bg.ts may register a webRequest.onBeforeRequest listener.',
+        },
+      ],
+    },
+  },
+  {
+    files: ['./src/services/web-req.bg.ts'],
+    rules: {
+      'no-restricted-properties': [
+        'error',
+        {
+          property: 'panelId',
+          message:
+            'Background panelId values are refreshed only during snapshot creation; ask the sidebar via takeNewTabContainer instead.',
+        },
+      ],
+    },
+  },
 ]
